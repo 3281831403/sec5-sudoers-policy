@@ -43,6 +43,8 @@ _SECTION_RE = re.compile(r"^\[\s*file\s*:\s*([^\]]+)\]\s*$")
 _TAG_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*:")
 _RUNAS_RE = re.compile(r"^\s*\(([^)]*)\)")
 _INCLUDE_PREFIX = "@include "
+_GLOB_CHARS = frozenset("*?[")
+_ENV_TAKE_NEXT = frozenset(("-u", "-C"))
 
 
 def _policy(policy: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -84,18 +86,16 @@ def _flatten(name: str, sections: Mapping[str, List[str]], stack: Sequence[str])
         raise ValueError("include cycle: " + " -> ".join(list(stack) + [name]))
     if name not in sections:
         raise ValueError("include target not found: " + name)
-    local = []
-    includes = []
+    lines = []
     for raw in sections[name]:
         stripped = raw.strip()
         if stripped.startswith(_INCLUDE_PREFIX):
-            includes.append(stripped[len(_INCLUDE_PREFIX):].strip())
+            target = stripped[len(_INCLUDE_PREFIX):].strip()
+            # Includes expand in place, in written order; repeated includes
+            # expand repeatedly.
+            lines.extend(_flatten(target, sections, tuple(stack) + (name,)))
         else:
-            local.append((name, raw))
-    lines = []
-    for target in reversed(includes):
-        lines.extend(_flatten(target, sections, tuple(stack) + (name,)))
-    lines.extend(local)
+            lines.append((name, raw))
     return lines
 
 
@@ -187,18 +187,28 @@ def _expand_tokens(
     kind: str,
     seen: Optional[Sequence[str]] = None,
 ) -> List[str]:
+    """Resolve aliases before comparison, expanding nested aliases in order."""
     visited = tuple(seen or ())
     resolved: List[str] = []
+    bucket = table.get(kind) or {}
     for token in tokens:
         token = str(token)
         if token in visited:
+            # Alias cycle: treat the name as a literal instead of looping.
+            resolved.append(token)
             continue
-        resolved.append(token)
+        if token in bucket:
+            resolved.extend(_expand_tokens(bucket[token], table, kind, visited + (token,)))
+        else:
+            resolved.append(token)
     return resolved
 
 
 def check_tags(rule: Mapping[str, Any]) -> Dict[str, bool]:
-    """Return the effective tag state of one rule."""
+    """Return the effective tag state of one rule.
+
+    Tags take effect left to right; a later PASSWD revokes an earlier NOPASSWD.
+    """
     state = {"nopasswd": False, "noexec": False, "setenv": False, "log_input": False}
     for raw in rule.get("tags") or []:
         name = str(raw).upper()
@@ -207,7 +217,7 @@ def check_tags(rule: Mapping[str, Any]) -> Dict[str, bool]:
         if name == "NOPASSWD":
             state["nopasswd"] = True
         elif name == "PASSWD":
-            state["nopasswd"] = state["nopasswd"]
+            state["nopasswd"] = False
         elif name == "NOEXEC":
             state["noexec"] = True
         elif name == "SETENV":
@@ -217,48 +227,94 @@ def check_tags(rule: Mapping[str, Any]) -> Dict[str, bool]:
     return state
 
 
-def _path_match(pattern: str, path: str) -> bool:
-    pieces = ["^"]
-    for char in pattern:
-        if char == "*":
-            pieces.append(".*")
-        elif char == "?":
-            pieces.append(".")
-        else:
-            pieces.append(re.escape(char))
-    pieces.append("$")
-    return re.match("".join(pieces), path) is not None
+def _has_glob(text: str) -> bool:
+    return any(char in _GLOB_CHARS for char in text)
 
 
-def _args_match(pattern: str, args: Sequence[str]) -> bool:
-    if pattern == "*":
-        return True
-    joined = " ".join(args)
+def _glob_regex(pattern: str, sep_restricted: bool) -> "re.Pattern[str]":
+    """Translate a sudoers glob to an anchored regular expression.
+
+    When ``sep_restricted`` is true, ``*`` and ``?`` never match a path
+    separator, so globs cannot cross directory boundaries.
+    """
+    star = "[^/]*" if sep_restricted else ".*"
+    question = "[^/]" if sep_restricted else "."
     pieces = ["^"]
-    for char in pattern:
+    i = 0
+    length = len(pattern)
+    while i < length:
+        char = pattern[i]
         if char == "*":
-            pieces.append(".*")
+            pieces.append(star)
+            i += 1
         elif char == "?":
-            pieces.append(".")
+            pieces.append(question)
+            i += 1
+        elif char == "[":
+            end = i + 1
+            if end < length and pattern[end] in ("!", "^"):
+                end += 1
+            if end < length and pattern[end] == "]":
+                end += 1
+            while end < length and pattern[end] != "]":
+                end += 1
+            if end >= length:
+                pieces.append(re.escape("["))
+                i += 1
+            else:
+                body = pattern[i + 1:end]
+                if body[:1] in ("!", "^"):
+                    body = "^" + body[1:]
+                pieces.append("[" + body + "]")
+                i = end + 1
         else:
             pieces.append(re.escape(char))
+            i += 1
     pieces.append("$")
-    return re.match("".join(pieces), joined) is not None
+    return re.compile("".join(pieces))
 
 
 def _spec_matches(spec: str, argv: Sequence[str]) -> bool:
     spec = spec.strip()
-    if spec in ("", "ALL"):
+    if not spec:
+        # An empty command specification never matches.
+        return False
+    if not argv:
+        # An empty argv vector never matches.
+        return False
+    program = str(argv[0])
+    if spec == "ALL":
         return True
     if spec.endswith("/"):
-        program = argv[0]
-        return program.startswith(spec) and len(program) > len(spec)
+        # Directory specification: only direct files inside that directory,
+        # never crossing a path separator.
+        if not program.startswith(spec):
+            return False
+        tail = program[len(spec):]
+        return bool(tail) and "/" not in tail
     parts = spec.split(None, 1)
-    if not _path_match(parts[0], argv[0]):
+    pattern = parts[0]
+    # Commands match by absolute path only.
+    if not pattern.startswith("/") or not program.startswith("/"):
+        return False
+    if _has_glob(pattern):
+        if _glob_regex(pattern, sep_restricted=True).match(program) is None:
+            return False
+    elif pattern != program:
         return False
     if len(parts) == 1:
-        return True
-    return _args_match(parts[1], argv[1:])
+        # Plain command with no argument specification requires an empty
+        # argument vector.
+        return len(argv) == 1
+    arg_pattern = parts[1]
+    if not arg_pattern:
+        return len(argv) == 1
+    args = [str(token) for token in argv[1:]]
+    if _has_glob(arg_pattern):
+        # Only an explicit wildcard relaxes argument matching.
+        return _glob_regex(arg_pattern, sep_restricted=False).match(" ".join(args)) is not None
+    # A plain specification requires the argument vectors to be exactly equal.
+    return arg_pattern.split() == args
 
 
 def match_command(rule: Mapping[str, Any], argv: Sequence[str], policy: Optional[Mapping[str, Any]] = None):
@@ -266,15 +322,18 @@ def match_command(rule: Mapping[str, Any], argv: Sequence[str], policy: Optional
     options = _policy(policy)
     argv = list(argv or [])
     if not argv:
-        return {"matched": True, "spec": "ALL", "reason": "ok"}
+        return {"matched": False, "spec": None, "reason": "empty-argv"}
     for token in argv:
         text = str(token)
         if any(char in options["metachars"] for char in text):
             return {"matched": False, "spec": None, "reason": "metachar"}
     found = None
     for spec in rule.get("commands") or []:
-        if _spec_matches(str(spec), argv):
-            found = str(spec)
+        text = str(spec)
+        if not text.strip():
+            continue
+        if _spec_matches(text, argv):
+            found = text
     if found is None:
         return {"matched": False, "spec": None, "reason": "no-match"}
     return {"matched": True, "spec": found, "reason": "ok"}
@@ -285,7 +344,39 @@ def _basename(path: str) -> str:
 
 
 def _program_names(argv: Sequence[str], policy: Mapping[str, Any]) -> List[str]:
-    return [_basename(argv[0])]
+    """All program names reachable from argv, unwrapping known wrappers.
+
+    NOEXEC applies to the subcommand a wrapper starts, so walk through
+    env/xargs/nohup and collect every program name on the way.
+    """
+    names: List[str] = []
+    idx = 0
+    consumed: set = set()
+    while idx < len(argv):
+        name = _basename(argv[idx])
+        names.append(name)
+        if name not in policy["wrappers"] or name in consumed:
+            break
+        consumed.add(name)
+        idx += 1
+        if name == "env":
+            while idx < len(argv):
+                arg = str(argv[idx])
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in _ENV_TAKE_NEXT:
+                    idx += 2
+                    continue
+                if arg.startswith("-") or "=" in arg:
+                    idx += 1
+                    continue
+                break
+        elif name == "xargs":
+            while idx < len(argv) and str(argv[idx]).startswith("-"):
+                idx += 1
+        # nohup: the next token is the wrapped command.
+    return names
 
 
 def _user_match(user: str, rule: Mapping[str, Any], table: Mapping[str, Mapping[str, List[str]]]) -> bool:
@@ -349,8 +440,8 @@ def evaluate(
         expanded["commands"] = _expand_tokens(entry.get("commands") or [], table, "cmnd")
         checked = match_command(expanded, argv, options)
         if checked["matched"]:
+            # Keep scanning: the last matching rule in the file wins.
             chosen = (entry, checked)
-            break
     if chosen is None:
         return _decision("deny", "no-match")
     rule, checked = chosen
@@ -363,33 +454,20 @@ def evaluate(
 
 
 def batch_eval(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Evaluate independent items, each with its own rules."""
+    """Evaluate independent items, each with its own rules.
+
+    Items never share state: every item is evaluated on its own and a hit or
+    miss from one item cannot influence the next.
+    """
     results: List[Dict[str, Any]] = []
-    previous = None
     for item in items:
-        rules = item.get("rules") or []
-        table = _alias_table(rules)
-        matched = None
-        for entry in rules:
-            if entry.get("kind") != "rule":
-                continue
-            if not _user_match(item.get("user"), entry, table):
-                continue
-            if not _host_match(item.get("host"), entry, table):
-                continue
-            expanded = dict(entry)
-            expanded["commands"] = _expand_tokens(entry.get("commands") or [], table, "cmnd")
-            checked = match_command(expanded, item.get("argv") or [], item.get("policy"))
-            if checked["matched"]:
-                matched = (entry, checked)
-                break
-        if matched is None:
-            matched = previous
-        if matched is None:
-            results.append(_decision("deny", "no-match"))
-        else:
-            rule, checked = matched
-            tags = check_tags(rule)
-            results.append(_decision("allow", "ok", tags, rule, checked["spec"]))
-        previous = matched
+        results.append(
+            evaluate(
+                item.get("user"),
+                item.get("host"),
+                item.get("argv") or [],
+                item.get("rules") or [],
+                item.get("policy"),
+            )
+        )
     return results
